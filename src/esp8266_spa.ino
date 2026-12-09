@@ -5,6 +5,8 @@
 // CircularBuffer
 // PubSubClient
 
+// NOTE: MAX485 chips are 5V and not compatible with the Balboa 485 bus
+
 // TODO:
 // HomeAssistant autodiscover - DONE
 // Configuration handling -> DONE
@@ -29,16 +31,28 @@
 #include <ESP8266httpUpdate.h>
 
 
-
-#define VERSION "0.37.4"
+#define ENABLE_ARDUINO_OTA   true
+#define ENABLE_HTTP_UPDATER  true
+#define ENABLE_TIME_SYNC     true
+#define TIME_24H_FORMAT      false
+#define TZ_INFO              "EST5EDT"
+#define NTP_SERVER_1         "pool.ntp.org"
+#define NTP_SERVER_2         "time.nist.gov"
+#define VERSION "0.37.5"
 String NEXTVERSION = "http://github.com/EmmanuelLM/esp8266_spa/blob/master/firmware.0.37.5.bin";
-String WIFI_SSID = "beanwifi";
-String WIFI_PASSWORD = "RosieAndElisaBean1";
-String BROKER = "192.168.8.126";
-String BROKER_LOGIN = "mqtt";
-String BROKER_PASS = "13Cambridge!";
+String WIFI_SSID = "SpectrumWIFI";
+String WIFI_PASSWORD = "wifipassword123";
+//Testing local broker from PING test.mosquitto.org
+// String BROKER = "54.36.178.49";
+// String BROKER_LOGIN = "";
+// String BROKER_PASS = "";
+String BROKER = "192.169.1.1";
+String BROKER_LOGIN = "HomeAssistant_Login";
+String BROKER_PASS = "HomeAssistant_Passowrd";
 #define AUTO_TX true //if your chip needs to pull D1 high/low set this to false
 #define SAVE_CONN true //save the ip details above to local filesystem
+#define CELSIUS 0
+#define FAHRENHEIT 1
 
 #define STRON String("ON").c_str()
 #define STROFF String("OFF").c_str()
@@ -77,6 +91,7 @@ char ip_settings = 0; //stages: 0-> want it; 1-> requested it; 2-> got it; 3-> f
 char wifi_settings = 0; //stages: 0-> want it; 1-> requested it; 2-> got it; 3-> further processed it
 char faultlog_minutes = 0; //temp logic so we only get the fault log once per 5 minutes
 char filtersettings_minutes = 0; //temp logic so we only get the filter settings once per 5 minutes
+bool update_time = 0;
 
 struct {
   uint8_t jet1 :2;
@@ -135,7 +150,9 @@ void _yield() {
   mqtt.loop();
   httpServer.handleClient();
   MDNS.update();
-  ArduinoOTA.handle();
+  #if ENABLE_ARDUINO_OTA
+    ArduinoOTA.handle();
+  #endif
 }
 
 void print_msg(CircularBuffer<uint8_t, 35> &data) {
@@ -331,9 +348,9 @@ void decodeState() {
   //print_msg(Q_in);
 
   // 25:Flag Byte 20 - Set Temperature
-  if (SpaConfig.temp_scale == 0) {
+  if (SpaConfig.temp_scale == FAHRENHEIT) {
     d = Q_in[25];
-  } else if (SpaConfig.temp_scale == 1){
+  } else if (SpaConfig.temp_scale == CELSIUS){
     d = Q_in[25] / 2;
     if (Q_in[25] % 2 == 1) d += 0.5;
   }
@@ -342,9 +359,9 @@ void decodeState() {
 
   // 7:Flag Byte 2 - Actual temperature
   if (Q_in[7] != 0xFF) {
-    if (SpaConfig.temp_scale == 0) {
+    if (SpaConfig.temp_scale == FAHRENHEIT) {
       d = Q_in[7];
-    } else if (SpaConfig.temp_scale == 1){
+    } else if (SpaConfig.temp_scale == CELSIUS){
       d = Q_in[7] / 2;
       if (Q_in[7] % 2 == 1) d += 0.5;
     }
@@ -368,6 +385,10 @@ void decodeState() {
   s += String(Q_in[9]);
   SpaState.minutes = Q_in[9];
   mqtt.publish("Spa/time/state", s.c_str());
+  if(SpaState.hour == 23 && SpaState.minutes >= 55)
+  { 
+    update_time = 1; 
+  }
 
   // 10:Flag Byte 5 - Heating Mode
   switch (Q_in[10]) {
@@ -473,9 +494,9 @@ void mqttpubsub() {
       Payload = "{\"name\":\"Hot tub status\",\"uniq_id\":\"ESP82Spa_1\",\"stat_t\":\"Spa/node/state\",\"platform\":\"mqtt\",\"dev\":{\"ids\":[\"ESP82Spa\"],\"name\":\"Esp Spa\",\"sw\":\""+String(VERSION)+"\"}}";
       mqtt.publish("homeassistant/binary_sensor/Spa/state/config", Payload.c_str(), true);
       //climate temperature
-      if (SpaConfig.temp_scale == 0) {
+      if (SpaConfig.temp_scale == FAHRENHEIT) {
         mqtt.publish("homeassistant/climate/Spa/temperature/config", "{\"name\":\"Hot tub thermostat\",\"uniq_id\":\"ESP82Spa_0\",\"temp_cmd_t\":\"Spa/target_temp/set\",\"mode_cmd_t\":\"Spa/heat_mode/set\",\"mode_stat_t\":\"Spa/heat_mode/state\",\"temp_unit\": \"F\",\"curr_temp_t\":\"Spa/temperature/state\",\"temp_stat_t\":\"Spa/target_temp/state\",\"min_temp\":\"80\",\"max_temp\":\"105\",\"modes\":[\"off\", \"heat\"], \"temp_step\":\"1\",\"platform\":\"mqtt\",\"dev\":{\"ids\":[\"ESP82Spa\"]}}", true);
-      } else if (SpaConfig.temp_scale == 1) {
+      } else if (SpaConfig.temp_scale == CELSIUS) {
         mqtt.publish("homeassistant/climate/Spa/temperature/config", "{\"name\":\"Hot tub thermostat\",\"uniq_id\":\"ESP82Spa_0\",\"temp_cmd_t\":\"Spa/target_temp/set\",\"mode_cmd_t\":\"Spa/heat_mode/set\",\"mode_stat_t\":\"Spa/heat_mode/state\",\"temp_unit\": \"C\",\"curr_temp_t\":\"Spa/temperature/state\",\"temp_stat_t\":\"Spa/target_temp/state\",\"min_temp\":\"27\",\"max_temp\":\"40\",\"modes\":[\"off\", \"heat\"], \"temp_step\":\"0.5\",\"platform\":\"mqtt\",\"dev\":{\"ids\":[\"ESP82Spa\"]}}", true);
       }
       //heat mode
@@ -556,30 +577,23 @@ void mqttpubsub() {
 }
 
 void reconnect() {
-  //int oldstate = mqtt.state();
-  //boolean connection = false;
-  // Loop until we're reconnected
   if (!mqtt.connected()) {
-    // Attempt to connect
-    if (BROKER_PASS == "") {
-      //connection =
-      mqtt.connect(String(String("Spa") + String(millis())).c_str());
-    }
-    else {
-      //connection =
-      mqtt.connect(String(String("Spa") + String(millis())).c_str(), BROKER_LOGIN.c_str(), BROKER_PASS.c_str());
-    }
-    //time to connect
-    delay(1000);
+    String clientId = "Spa-" + String(ESP.getChipId(), HEX) + "-" + String(millis());
+    bool connected = (BROKER_PASS == "")
+      ? mqtt.connect(clientId.c_str())
+      : mqtt.connect(clientId.c_str(), BROKER_LOGIN.c_str(), BROKER_PASS.c_str());
 
-    //have_config = 2;
-    if (have_config == 3) {
-      //have_config = 2; // we have disconnected, let's republish our configuration
-      mqttpubsub();
+    if (connected) {
+      mqtt.publish("Spa/node/status", "online", true);
+      if (have_config == 3) {
+        mqttpubsub();
+      }
+    } else {
+      Serial.print("MQTT connect failed, state=");
+      Serial.println(mqtt.state());
+      delay(2000);
     }
-
   }
-  mqtt.setBufferSize(512); //increase pubsubclient buffer size
 }
 
 // function called when a MQTT message arrived
@@ -639,9 +653,13 @@ void callback(char* p_topic, byte * p_payload, unsigned int p_length) {
   } else if (topic.equals("Spa/target_temp/set")) {
     // Get new set temperature
     double d = payload.toDouble();
-    if (d > 0) d *= 2; // Convert to internal representation
-    settemp = d;
-    send = 0xff;
+    if(d > 0){
+      if (SpaConfig.temp_scale == CELSIUS) {
+        d *= 2; // Convert to internal representation
+      }
+      settemp = d;
+      send = 0xff;
+    }
   }
 }
 
@@ -776,23 +794,69 @@ void setup() {
 
   // Reset because of no connection
   if (WiFi.status() != WL_CONNECTED) {
+    //Serial.println("ERROR: Not connected to WIFI SSID: " + WIFI_SSID);
+    //Serial.println("Check SSID and Password again...");
     // STA LOGIC HERE
     wifi_settings = 1;
 
     // SAVE WIFI SETTINGS TO FILESYSTEM
     hardreset();
   }
+  else
+  {
+    #if ENABLE_TIME_SYNC
+      configTzTime(TZ_INFO, NTP_SERVER_1, NTP_SERVER_2);
+      update_time = 1;
+    #endif
+    MDNS.begin("spa");
+    MDNS.addService("http", "tcp", 80);
+    // Optional: set hostname, password, and port
+    #if ENABLE_ARDUINO_OTA
+      ArduinoOTA.setHostname("spa");
+      ArduinoOTA.setPassword("your-ota-password");
+      ArduinoOTA.setPort(8266); // default is 8266
 
-  httpUpdater.setup(&httpServer, "admin", "");
+      ArduinoOTA.onStart([]() {
+        lastrx = millis();
+        LittleFS.end();
+        String type = (ArduinoOTA.getCommand() == U_FLASH) ? "sketch" : "filesystem";
+        // NOTE: if updating filesystem, unmount LittleFS first if mounted
+        if (mqtt.connected()) mqtt.publish("Spa/node/debug", ("OTA Start: " + type).c_str());
+      });
+
+      ArduinoOTA.onEnd([]() {
+        if (mqtt.connected()) mqtt.publish("Spa/node/debug", "OTA End");
+      });
+
+      ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+        // Keep this light so RS-485 / Wi-Fi / watchdog stay happy
+        lastrx = millis();
+        yield();
+      });
+
+      ArduinoOTA.onError([](ota_error_t error) {
+        String msg = "OTA Error[" + String(error) + "]: ";
+        if (error == OTA_AUTH_ERROR) msg += "Auth Failed";
+        else if (error == OTA_BEGIN_ERROR) msg += "Begin Failed";
+        else if (error == OTA_CONNECT_ERROR) msg += "Connect Failed";
+        else if (error == OTA_RECEIVE_ERROR) msg += "Receive Failed";
+        else if (error == OTA_END_ERROR) msg += "End Failed";
+        if (mqtt.connected()) mqtt.publish("Spa/node/debug", msg.c_str());
+      });
+
+      ArduinoOTA.begin();
+    #endif
+  }
+  #if ENABLE_HTTP_UPDATER
+    httpUpdater.setup(&httpServer, "admin", "");
+  #endif
   httpServer.begin();
 
   mqtt.setServer(BROKER.c_str(), 1883);
+  mqtt.setBufferSize(512); //increase pubsubclient buffer size
   mqtt.setCallback(callback);
   mqtt.setKeepAlive(10);
   mqtt.setSocketTimeout(20);
-
-  MDNS.begin("spa");
-  MDNS.addService("http", "tcp", 80);
 
   /*the below is for debug purposes
   mqtt.connect("Spa1", BROKER_LOGIN.c_str(), BROKER_PASS.c_str());
@@ -916,7 +980,31 @@ void loop() {
             Q_out.push(0x01);
             //mqtt.publish("Spa/config/status", "Getting config");
             have_config = 1;
-          } else if (have_faultlog == 0) { // Get the fault log
+          } else if(update_time){
+              #if ENABLE_TIME_SYNC
+                time_t now = time(nullptr);
+                if (now > 1700000000) {
+                  struct tm timeinfo;
+                  localtime_r(&now, &timeinfo);
+                  uint8_t hour_byte = timeinfo.tm_hour;
+                  #if TIME_24H_FORMAT
+                    hour_byte |= 0x80;
+                  #endif
+                  uint8_t min_byte = timeinfo.tm_min;
+                  if(min_byte != SpaState.minutes){
+                    // Queue 0x21 with hour_byte and min_byte when spa clock is off
+                    // Example when you flag a time sync to send (e.g., send == 0x21)
+                    Q_out.push(id);
+                    Q_out.push(0xBF);
+                    Q_out.push(0x21);
+                    Q_out.push(hour_byte);   // e.g. hour (or hour | 0x80 for 24h mode)
+                    Q_out.push(min_byte); // 0..59
+                    mqtt.publish("Spa/time/update", String(id).c_str());
+                  }
+                }
+              #endif
+              update_time = 0;
+          }else if (have_faultlog == 0) { // Get the fault log
             Q_out.push(id);
             Q_out.push(0xBF);
             Q_out.push(0x22);
@@ -980,9 +1068,8 @@ void loop() {
   }
 
   // Long time no receive
-  if (millis() - lastrx > 10000) {
-    if (PRODUCTION) {
+  if (lastrx > 0 && millis() - lastrx > 30000)
+  {
       hardreset();
-    }
   }
 }
